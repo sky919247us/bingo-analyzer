@@ -79,3 +79,24 @@ dev 專用端點（只有設 `ARCADE_DEV_LOGIN=1` 才存在，正式環境一律
 - 0004 之前的舊注單沒有 `draw_at`，補撈和退款的門檻改用 `created_at` 計算，門檻會提早，最多約 1 小時。
 - 「同一組不可重複預約」只在前端擋，後端只檢查每期 20 項上限。
 - 每日任務的「注」以注單列數計算（一個超級獎號 item 算 1 注），跟 `stats.totalBets` 的算法相同。
+
+## 台彩轉抓（mini-pc 推送）— 2026-12-06 起
+台彩從 2026-12-02 起依 IP 擋掉 Cloudflare：Worker 直連三支 API 一律回 403，GCP VPS 也一樣被擋。現在改成由家中的 mini-pc（台灣家用網路）抓開獎資料，再推給 Worker。
+- **推送程式**：`worker/relay/bingo-relay.mjs`，用 Node 18 以上，不需安裝套件。
+  - 安裝在 mini-pc 的 `C:\bingo-relay\`，旁邊放一個 `config.json`，內容是 `{ workerUrl, relayKey }`。這個檔案不進 git。
+  - 由系統排程 `BingoRelay` 啟動：開機即執行、身分是 SYSTEM、不必登入。`run-relay.cmd` 會在 node 結束 10 秒後自動重啟。
+  - 安裝方式：在 mini-pc 以系統管理員身分執行 `install-task.ps1`。
+- **推送頻率**：
+  - 開獎時段（台北 07:04 以後）每 15 秒偵測一次新期，有新期就推當日完整資料。
+  - 程式啟動時和之後每小時，補推前 2 天的資料。
+- **Worker 端**：`POST /api/kv/ingest`，用 `Authorization: Bearer <RELAY_KEY>` 驗證，`RELAY_KEY` 存在 Worker secret。
+  - 當日資料：與 KV `today_draws` 合併，有變化才寫入。
+  - 其他日期：只補 D1 `draw_results` 缺的期別。
+  - 推送完會觸發結算。
+- **排程直連遇到 403**：立即停止，不再重試。哪天台彩解除封鎖，直連會自動恢復。
+- **紀錄**：mini-pc 的 `C:\bingo-relay\relay.log`；程式當掉時寫 `relay-crash.log`。
+- **換密鑰**：
+  1. 產生新密鑰後，執行 `npx wrangler secret put RELAY_KEY`。
+  2. 更新 mini-pc 的 `config.json`。
+  3. 重啟 `BingoRelay` 排程：先 `Stop-ScheduledTask`，再 `Start-ScheduledTask`。
+- **mini-pc 停電或斷網時**：這段期間不會更新。恢復後程式會自動補推；72 小時內仍沒有結果的期別會自動退款。

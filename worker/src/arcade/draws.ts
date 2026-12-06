@@ -35,7 +35,7 @@ export interface IncomingDraw {
   date: string | null;
   drawTime: string | null;
   openOrder: number[] | null;
-  source: 'kv' | 'tlc_history';
+  source: 'kv' | 'tlc_history' | 'relay';
 }
 
 interface DrawDbRow { period: string; numbers: string; super_number: number; draw_time: string | null }
@@ -69,6 +69,18 @@ export async function upsertDraws(env: ArcadeEnv, draws: IncomingDraw[]): Promis
       bigSmallOf(d.result.numbers), oddEvenOf(d.result.numbers), d.source, now,
     )));
   }
+}
+
+/** 只寫入 D1 還沒有（或缺 draw_time）的期別，回傳實際寫入筆數；省 D1 寫入額度 */
+export async function upsertMissingDraws(env: ArcadeEnv, draws: IncomingDraw[]): Promise<number> {
+  if (draws.length === 0) return 0;
+  const existing = await dbResults(env, draws.map((d) => d.result.period));
+  const toWrite = draws.filter((d) => {
+    const e = existing.get(d.result.period);
+    return !e || (!e.draw_time && d.drawTime);
+  });
+  await upsertDraws(env, toWrite);
+  return toWrite.length;
 }
 
 /** 從 D1 查多期結果 */

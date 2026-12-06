@@ -9,6 +9,8 @@ export interface ArcadeEnv {
   ADMIN_LINE_IDS?: string;
   /** 只有本地測試可設為 "1"；正式環境絕不可設 */
   ARCADE_DEV_LOGIN?: string;
+  /** mini-pc 轉抓推送用的共用密鑰（POST /api/kv/ingest 的 Bearer token） */
+  RELAY_KEY?: string;
 }
 
 export interface UserRow {

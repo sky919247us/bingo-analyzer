@@ -1,5 +1,7 @@
 import { handleArcade, isArcadePath } from './arcade/router';
 import { settleFromKv } from './arcade/settle';
+import { upsertMissingDraws, type IncomingDraw } from './arcade/draws';
+import { toDrawResult } from './arcade/db';
 import type { ArcadeEnv } from './arcade/types';
 
 export interface Env extends ArcadeEnv {
@@ -167,11 +169,128 @@ async function writeToday(env: Env, draws: any[]): Promise<void> {
     await env.BINGO_KV.put('today_draws', JSON.stringify(payload));
 }
 
+/** 台北「營業日」：00:00~04:59 視為前一天（與 syncDrawsToKV 換日邏輯一致） */
+function taipeiBusinessDate(now: Date): string {
+    const shifted = new Date(now.getTime() + 8 * 3600_000); // 台北 = UTC+8，無夏令時間
+    if (shifted.getUTCHours() < 5) shifted.setUTCDate(shifted.getUTCDate() - 1);
+    return shifted.toISOString().slice(0, 10);
+}
+
+/** 固定時間比較，避免從回應時間猜出密鑰 */
+function safeEqual(a: string, b: string): boolean {
+    if (a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return diff === 0;
+}
+
+function json(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), { status, headers: corsHeaders });
+}
+
+/**
+ * POST /api/kv/ingest —— mini-pc（台灣家用網路）轉抓台彩後推送進來
+ * 台彩自 2026-12-02 起依 IP 擋 Cloudflare，Worker 直連一律 403，改由 mini-pc 主動推送。
+ * body: { date: 'YYYY-MM-DD', draws: [{ period, drawTime, numbers[20], superNumber, openOrder? }], oehl? }
+ *   - date 為當日（台北營業日）→ 與 KV today_draws 合併後寫回（只在有變化時寫），並更新 oehl_stats
+ *   - 其他日期（補推前幾天）→ 只補 D1 draw_results 缺的期別
+ * 之後觸發娛樂機結算。只接受帶正確 RELAY_KEY 的請求。
+ */
+async function handleIngest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (request.method !== 'POST') return json({ error: 'Method Not Allowed' }, 405);
+    if (!env.RELAY_KEY) return json({ error: 'RELAY_KEY 未設定' }, 503);
+    if (!safeEqual(request.headers.get('Authorization') ?? '', `Bearer ${env.RELAY_KEY}`)) {
+        return json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: any;
+    try { body = await request.json(); } catch { return json({ error: '不是 JSON' }, 400); }
+    const date = typeof body?.date === 'string' ? body.date : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return json({ error: 'date 格式錯誤' }, 400);
+    if (!Array.isArray(body.draws) || body.draws.length > 260) return json({ error: 'draws 必須是陣列（最多 260 筆）' }, 400);
+
+    const draws: any[] = [];
+    for (const d of body.draws) {
+        if (!/^\d{9}$/.test(String(d?.period ?? ''))) return json({ error: `period 格式錯誤：${String(d?.period).slice(0, 20)}` }, 400);
+        const r = toDrawResult(d);
+        if (!r) return json({ error: `號碼不合法：${d.period}` }, 400);
+        const drawTime = typeof d.drawTime === 'string' ? d.drawTime.slice(0, 25) : date;
+        // 有效時間但日期不是 date 的期別直接略過（與 syncDrawsToKV 的「newDraw 日期 ≠ 今日就捨棄」一致）
+        if (isValidDrawTime(drawTime) && drawTime.slice(0, 10) !== date) continue;
+        draws.push({ period: r.period, drawTime, numbers: r.numbers, superNumber: r.superNumber, ...(r.openOrder ? { openOrder: r.openOrder } : {}) });
+    }
+
+    const today = taipeiBusinessDate(new Date());
+    let kvWritten = false;
+    let d1Written = 0;
+
+    if (date === today) {
+        const savedDate = await env.BINGO_KV.get('today_date');
+        const cur: any[] = savedDate === today ? (await readToday(env)).draws : [];
+        if (savedDate !== today) {
+            // 換日：與 syncDrawsToKV 相同，先清空前一日的 today_draws，避免舊資料被當成今天
+            await env.BINGO_KV.put('today_date', today);
+            await writeToday(env, []);
+            kvWritten = true;
+        }
+
+        // 合併：先放推送來的，再用 KV 已有且時間有效的覆蓋（與 syncDrawsToKV 相同原則）
+        const map = new Map<string, any>();
+        draws.forEach(d => map.set(d.period, d));
+        cur.forEach(d => {
+            const key = String(d.period);
+            const incoming = map.get(key);
+            if (!incoming) { map.set(key, d); return; }
+            const openOrder = incoming.openOrder ?? d.openOrder; // 推送沒帶開出順序時保留 KV 既有的
+            map.set(key, {
+                ...incoming,
+                drawTime: isValidDrawTime(d.drawTime) ? d.drawTime : incoming.drawTime,
+                ...(openOrder ? { openOrder } : {}),
+            });
+        });
+        const oehlTimeMap = new Map<string, string>();
+        for (const r of body.oehl?.todayResults ?? []) {
+            if (r?.drawTerm && typeof r.drawTime === 'string') oehlTimeMap.set(String(r.drawTerm), r.drawTime);
+        }
+        const merged = fillMissingTimes(Array.from(map.values()), oehlTimeMap)
+            .sort((a: any, b: any) => Number(b.period) - Number(a.period));
+
+        const sig = (arr: any[]) => arr.map(d => `${d.period}|${d.drawTime}|${d.openOrder ? 1 : 0}`).sort().join(',');
+        if (sig(merged) !== sig(cur)) {
+            await writeToday(env, merged);
+            kvWritten = true;
+            if (body.oehl && typeof body.oehl === 'object') {
+                await env.BINGO_KV.put('oehl_stats', JSON.stringify({ updatedAt: new Date().toISOString(), data: body.oehl }));
+            }
+        }
+    } else {
+        const incoming: IncomingDraw[] = draws.map(d => ({
+            result: { period: d.period, numbers: d.numbers, superNumber: d.superNumber, openOrder: d.openOrder },
+            date,
+            drawTime: null,
+            openOrder: d.openOrder ?? null,
+            source: 'relay',
+        }));
+        d1Written = await upsertMissingDraws(env, incoming);
+    }
+
+    // 有新資料才觸發結算（當日寫 KV 後由 settleFromKv 轉入 D1；補推前幾天時已直接寫 D1）
+    if (kvWritten || d1Written > 0) {
+        ctx.waitUntil(settleFromKv(env).catch(err => console.error('[ingest] 結算失敗:', err)));
+    }
+    return json({ ok: true, date, today, received: draws.length, kvWritten, d1Written });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     // 賓果娛樂機新端點（/api/* 但不含 /api/kv/*）：CORS 白名單，含 OPTIONS 預檢
     if (isArcadePath(url.pathname)) return handleArcade(request, env);
+    // mini-pc 轉抓推送（伺服器對伺服器，不需要 CORS）
+    if (url.pathname === '/api/kv/ingest') {
+      try { return await handleIngest(request, env, ctx); }
+      catch (err: any) { console.error('[ingest] 失敗:', err); return json({ error: String(err?.message ?? err) }, 500); }
+    }
     if (request.method === 'OPTIONS') return new Response(null, { headers: corsHeaders });
 
     try {
@@ -276,6 +395,8 @@ async function syncDrawsToKV(env: Env, skipRetry: boolean = false) {
       let oehlLatestPeriod: string | null = null;
       const MAX_RETRIES = skipRetry ? 0 : 20;
       const RETRY_DELAY = 10_000;
+      // 台彩自 2026-12-02 起依 IP 擋 Cloudflare（回 403）；遇到就不再重試，資料改由 mini-pc 推送（/api/kv/ingest）
+      let blocked = false;
 
       for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
           if (attempt > 0) {
@@ -290,6 +411,7 @@ async function syncDrawsToKV(env: Env, skipRetry: boolean = false) {
                   oehlLatestPeriod = String(results[0].drawTerm);
               }
           } catch (err) {
+              if (String(err).includes(' 403')) { blocked = true; break; }
               console.error('[syncDrawsToKV] fetchOEHLStatistic failed:', err);
           }
 
@@ -302,6 +424,11 @@ async function syncDrawsToKV(env: Env, skipRetry: boolean = false) {
           if (attempt === MAX_RETRIES) {
               console.log(`[syncDrawsToKV] 重試 ${MAX_RETRIES} 次後仍無新期數`);
           }
+      }
+
+      if (blocked) {
+          console.log('[syncDrawsToKV] 台彩回 403（擋 Cloudflare IP），本次略過直連；資料由 mini-pc 推送');
+          return;
       }
 
       // 儲存 OEHL 大小單雙統計到 KV（包一層 updatedAt，省掉獨立的 last_updated key）
